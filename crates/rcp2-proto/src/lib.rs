@@ -19,6 +19,7 @@
 mod state;
 mod stream;
 mod tree;
+mod write;
 
 pub use state::{BoardState, ChannelState, InputSource};
 pub use stream::{
@@ -26,6 +27,9 @@ pub use stream::{
     classify, decode_change,
 };
 pub use tree::{DecodeError, MAX_DEPTH, Node, Var, decode_tree, encode_tree};
+pub use write::{
+    EncodeError, MAX_MESSAGE_LEN, Message, Report, WriteValue, encode_message, message_reports,
+};
 
 /// USB vendor ID of RØDE Microphones.
 pub const VENDOR_ID: u16 = 0x19F7;
