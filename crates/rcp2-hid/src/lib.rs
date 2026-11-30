@@ -1,8 +1,11 @@
 //! `hidraw` transport for the RØDECaster Pro II control interface (Linux).
 //!
 //! Plain file I/O on `/dev/hidrawN`: no C library, no `unsafe`. The only
-//! writes this crate can perform are the two reports of the handshake, built
-//! by [`rcp2_proto`], where the dangerous mode bytes are not representable.
+//! writes this crate can perform are the two reports of the handshake and
+//! the property messages of [`rcp2_proto::Message`], all built by
+//! [`rcp2_proto`], where the dangerous mode bytes are not representable:
+//! a message only ever goes out on report 3. Choosing what may be written is
+//! the caller's job (D-017, [`rcp2_proto::plan`]).
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read as _, Write as _};
@@ -11,7 +14,10 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rcp2_proto::{KNOWN_PRODUCT_IDS, ModeCommand, VENDOR_ID, session_open_report};
+use rcp2_proto::{
+    EncodeError, KNOWN_PRODUCT_IDS, Message, ModeCommand, PROPERTY_OUT_REPORT_ID, VENDOR_ID,
+    message_reports, session_open_report,
+};
 
 /// Where the kernel lists `hidraw` devices.
 pub const SYS_CLASS_HIDRAW: &str = "/sys/class/hidraw";
@@ -83,6 +89,47 @@ pub enum HidError {
         /// Bytes in the report.
         expected: usize,
     },
+    /// A message could not be encoded: nothing was sent.
+    #[error("cannot encode the message: {0}")]
+    Encode(#[from] EncodeError),
+    /// A report other than a property report: never sent (hardware safety).
+    #[error("refused to send report {0}: only property reports (3) carry messages")]
+    NotPropertyReport(u8),
+    /// A message of several reports stopped partway.
+    #[error("interrupted after {sent} of {total} report(s): {source}")]
+    Interrupted {
+        /// Reports written before the failure.
+        sent: usize,
+        /// Reports in the message.
+        total: usize,
+        /// What stopped it.
+        source: Box<HidError>,
+    },
+}
+
+/// Sends the reports of `message` one by one through `write`, stopping at the
+/// first failure; refuses any report that is not a property report before
+/// sending anything.
+fn send_message(
+    message: &Message,
+    mut write: impl FnMut(&[u8]) -> Result<(), HidError>,
+) -> Result<(), HidError> {
+    let reports = message_reports(message)?;
+    if let Some(report) = reports
+        .iter()
+        .find(|report| report[0] != PROPERTY_OUT_REPORT_ID)
+    {
+        return Err(HidError::NotPropertyReport(report[0]));
+    }
+    let total = reports.len();
+    for (sent, report) in reports.iter().enumerate() {
+        write(report).map_err(|source| HidError::Interrupted {
+            sent,
+            total,
+            source: Box::new(source),
+        })?;
+    }
+    Ok(())
 }
 
 fn permission_hint(source: &io::Error) -> &'static str {
@@ -214,6 +261,19 @@ impl Board {
         self.write_report(&session_open_report())
     }
 
+    /// Sends one property message (report 3, in as many reports as it
+    /// takes). The board does not echo it back: read the state again to see
+    /// it applied.
+    ///
+    /// # Errors
+    ///
+    /// [`HidError::Encode`] if the message cannot be encoded (nothing sent),
+    /// [`HidError::Interrupted`] if a report cannot be written (the reports
+    /// before it were sent).
+    pub fn send(&mut self, message: &Message) -> Result<(), HidError> {
+        send_message(message, |report| self.write_report(report))
+    }
+
     /// Starts a thread reading every input report into the returned channel,
     /// timestamped from `start`. The thread stops at the first read error or
     /// when the receiver is dropped and the next report arrives.
@@ -302,7 +362,63 @@ pub fn capture(board: &mut Board, limit: Duration, idle: Duration) -> Result<Cap
 
 #[cfg(test)]
 mod tests {
-    use super::{find_device, find_devices, parse_hid_id};
+    use super::{HidError, find_device, find_devices, parse_hid_id, send_message};
+    use rcp2_proto::{Message, WriteValue};
+
+    fn preset(len: usize) -> Message {
+        Message::SetProperty {
+            path: vec![256, 4],
+            name: "fxPresetContents".to_owned(),
+            value: WriteValue::String("a".repeat(len)),
+        }
+    }
+
+    #[test]
+    fn a_message_goes_out_whole_on_property_reports() {
+        let mut written = Vec::new();
+        send_message(&preset(400), |report| {
+            written.push(report.to_vec());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(written.len(), 2);
+        assert!(written.iter().all(|report| report[0] == 3));
+    }
+
+    #[test]
+    fn w8_a_failed_report_stops_the_message_and_says_where() {
+        let mut calls = 0;
+        let err = send_message(&preset(400), |_| {
+            calls += 1;
+            if calls == 2 {
+                Err(HidError::NotFound)
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            HidError::Interrupted {
+                sent: 1,
+                total: 2,
+                ..
+            }
+        ));
+        // Nothing is sent for a message that cannot be encoded.
+        let mut sent = false;
+        let bad = Message::SetProperty {
+            path: vec![26],
+            name: "a\0b".to_owned(),
+            value: WriteValue::Bool(true),
+        };
+        let err = send_message(&bad, |_| {
+            sent = true;
+            Ok(())
+        });
+        assert!(matches!(err, Err(HidError::Encode(_))));
+        assert!(!sent);
+    }
     use std::fs;
     use std::path::{Path, PathBuf};
 
@@ -362,7 +478,7 @@ mod tests {
     #[test]
     fn reports_missing_and_ambiguous_boards() {
         let none = fake_sysfs("none", &[("hidraw0", "0003:0000046D:0000C52B")]);
-        assert!(matches!(find_device(&none), Err(super::HidError::NotFound)));
+        assert!(matches!(find_device(&none), Err(HidError::NotFound)));
         let two = fake_sysfs(
             "two",
             &[
@@ -370,10 +486,7 @@ mod tests {
                 ("hidraw2", "0003:000019F7:00000078"),
             ],
         );
-        assert!(matches!(
-            find_device(&two),
-            Err(super::HidError::Multiple(2))
-        ));
+        assert!(matches!(find_device(&two), Err(HidError::Multiple(2))));
         fs::remove_dir_all(&none).unwrap();
         fs::remove_dir_all(&two).unwrap();
     }

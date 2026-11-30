@@ -6,9 +6,12 @@
 //! subscribes when asked (D-041, table A of `05-Etats-et-flux`): a board
 //! nobody asked to follow still powers off after the computer. Once
 //! subscribed, it keeps an up-to-date copy of the board's state tree, which
-//! other commands read through a private Unix socket. Read-only: it never writes a
-//! setting to the board. Alongside, it recreates the named outputs when the
-//! board's sound card comes back (see [`crate::keeper`]).
+//! other commands read through a private Unix socket. It writes a setting to
+//! the board only when a client asks (`rcp2ctl set`), one at a time, after
+//! checking it against the current state, and reads the state back to tell
+//! whether the board took it (D-044, table W of `05-Etats-et-flux` § 7 bis).
+//! Alongside, it recreates the named outputs when the board's sound card
+//! comes back (see [`crate::keeper`]).
 
 use std::fs;
 use std::io::{self, BufRead as _, BufReader, Read as _, Write};
@@ -16,12 +19,15 @@ use std::os::unix::fs::{FileTypeExt as _, PermissionsExt as _};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::RecvTimeoutError;
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rcp2_proto::{BoardState, Change, DumpAssembler, Incoming, Node, apply_property, classify};
+use rcp2_proto::{
+    BoardState, Change, DumpAssembler, Incoming, Message, Node, Var, WriteValue, apply_property,
+    classify, encode_message,
+};
 use serde::{Deserialize, Serialize};
 
 /// Socket file name inside the runtime directory.
@@ -42,7 +48,9 @@ const CLIENT_TIMEOUT: Duration = Duration::from_secs(2);
 ///    not the fader's position, I-013) becomes `fader_count`.
 /// 7: `subscribed`, and the `follow` request: the service subscribes to the
 ///    board only when asked (D-041).
-pub(crate) const PROTOCOL_VERSION: u32 = 7;
+/// 8: the `set` and `check` requests: write one processing setting, or show
+///    what would be written (D-044).
+pub(crate) const PROTOCOL_VERSION: u32 = 8;
 /// How long the previous state is still served while a new dump is awaited:
 /// a dump takes a moment, one that never comes must not leave old values.
 const STALE_FOR: Duration = Duration::from_secs(15);
@@ -71,6 +79,13 @@ const MAX_ANSWER: usize = 1 << 20;
 const BUSY_ANSWER: &str = "{\"error\":\"busy\"}";
 /// Pause after a failed `accept`, so a persistent error cannot spin.
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(200);
+/// How long after a write the state read back may take to come (W9): the
+/// board does not echo our writes, so a new dump is asked for, at most
+/// [`RESYNC_EVERY`] after the previous one, and takes a second or two.
+const VERIFY_WITHIN: Duration = RESYNC_EVERY.saturating_add(CHUNK_SILENCE.saturating_mul(2));
+/// How long the client of a write waits for its outcome: the check, the
+/// session's next look at the queue, and a margin.
+pub(crate) const WRITE_TIMEOUT: Duration = VERIFY_WITHIN.saturating_add(Duration::from_secs(3));
 
 /// Error of the service or of a client of it.
 #[derive(Debug, thiserror::Error)]
@@ -168,6 +183,7 @@ impl StateDto {
             refreshing_since,
             starting_since,
             notifications,
+            ..
         } = *shared;
         let recent = |since: Instant| now.saturating_duration_since(since) < STALE_FOR;
         let tree = tree
@@ -201,6 +217,10 @@ impl StateDto {
 
 /// What the session thread shares with the socket server.
 #[derive(Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent facts of the session, each set and read on its own"
+)]
 struct Shared {
     connected: bool,
     /// The handshake was sent in this session (A2, A3).
@@ -216,6 +236,10 @@ struct Shared {
     /// (first dump in, board not found, or session ended).
     starting_since: Option<Instant>,
     notifications: u64,
+    /// A write waiting for the session to send it (W6).
+    queued: Option<Job>,
+    /// A write is queued or being checked: another is refused (W7).
+    writing: bool,
 }
 
 type SharedState = Arc<Mutex<Shared>>;
@@ -328,6 +352,351 @@ fn take_subscription(shared: &SharedState, report_seen: bool, now: Instant) -> b
     true
 }
 
+// Table W of `05-Etats-et-flux` § 7 bis: writing one setting (D-044).
+
+/// A value in a write's outcome.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum Value {
+    Bool(bool),
+    Number(f64),
+    /// Any other type, as text (never written by `set`).
+    Text(String),
+}
+
+impl Value {
+    fn of(var: &Var) -> Self {
+        match var {
+            Var::Bool(value) => Self::Bool(*value),
+            Var::Double(value) => Self::Number(*value),
+            Var::Int(value) => Self::Number(f64::from(*value)),
+            other => Self::Text(format!("{other:?}")),
+        }
+    }
+}
+
+/// What became of a write, as sent to the client.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum WriteOutcome {
+    /// W1 to W4, W7: nothing sent.
+    Refused { reason: String },
+    /// `check` (`--dry-run`): what would be sent; nothing sent.
+    Planned { before: Value, reports: Vec<String> },
+    /// W6: sent, and the state read back holds the new value.
+    Verified { before: Value, after: Value },
+    /// W6: sent, but the state read back holds another value (none: the
+    /// property is gone).
+    NotTaken { before: Value, after: Option<Value> },
+    /// W9: sent (or perhaps sent), but no state read back in time.
+    Unverified { before: Value, reason: String },
+    /// W8: not sent, or only part of it; the session ended.
+    Interrupted { before: Value, reason: String },
+}
+
+/// The answer to `set` and `check`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct WriteDto {
+    pub(crate) version: u32,
+    pub(crate) outcome: WriteOutcome,
+}
+
+/// A write a client asks for: the strip by its tree index and the source
+/// the client saw feeding it (checked again: the client does not guess),
+/// the property, and its raw value.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct WriteRequest {
+    /// Only show what would be sent (`check`).
+    pub(crate) dry_run: bool,
+    pub(crate) index: usize,
+    pub(crate) source: i32,
+    pub(crate) property: String,
+    pub(crate) value: WriteValue,
+}
+
+impl WriteRequest {
+    /// The request line: `set|check <index> <source> <property> <value>`.
+    pub(crate) fn line(&self) -> String {
+        let verb = if self.dry_run { "check" } else { "set" };
+        let value = match &self.value {
+            WriteValue::Bool(value) => value.to_string(),
+            WriteValue::Double(value) => value.to_string(),
+            WriteValue::Int(value) => value.to_string(),
+            WriteValue::String(value) => value.clone(),
+        };
+        format!(
+            "{verb} {} {} {} {value}",
+            self.index, self.source, self.property
+        )
+    }
+
+    /// Reads a request line; `None` if it is not a write request. Only
+    /// booleans and numbers are taken: `set` writes nothing else.
+    fn parse(line: &str) -> Option<Self> {
+        let mut words = line.split_ascii_whitespace();
+        let dry_run = match words.next()? {
+            "set" => false,
+            "check" => true,
+            _ => return None,
+        };
+        let index = words.next()?.parse().ok()?;
+        let source = words.next()?.parse().ok()?;
+        let property = words.next()?.to_owned();
+        let value = match words.next()? {
+            "true" => WriteValue::Bool(true),
+            "false" => WriteValue::Bool(false),
+            number => WriteValue::Double(number.parse().ok()?),
+        };
+        words.next().is_none().then_some(Self {
+            dry_run,
+            index,
+            source,
+            property,
+            value,
+        })
+    }
+}
+
+/// A write accepted, waiting to be sent and checked by the session.
+struct Job {
+    request: WriteRequest,
+    reply: mpsc::Sender<WriteOutcome>,
+}
+
+/// W1: the state a write is checked against, if it is the board's.
+fn ready(state: &Shared) -> Result<&Node, String> {
+    if !state.connected {
+        return Err("the board is not connected".to_owned());
+    }
+    if !state.subscribed {
+        return Err(
+            "the board is not followed: run `rcp2ctl board` first, then try again".to_owned(),
+        );
+    }
+    match &state.tree {
+        Some(tree) if state.refreshing_since.is_none() && state.starting_since.is_none() => {
+            Ok(tree)
+        }
+        _ => Err("the board's state is being read: try again in a moment".to_owned()),
+    }
+}
+
+/// Checks a write against the state the session has (W1 to W4).
+fn plan(state: &Shared, request: &WriteRequest) -> Result<rcp2_proto::Plan, String> {
+    let tree = ready(state)?;
+    rcp2_proto::plan(
+        tree,
+        request.index,
+        request.source,
+        &request.property,
+        request.value.clone(),
+    )
+    .map_err(|refusal| refusal.to_string())
+}
+
+/// The reports of a message as hex, for `check`: report ID, then the bytes
+/// that carry the message (the zero padding left out).
+fn reports_hex(message: &Message) -> Result<Vec<String>, String> {
+    let body = encode_message(message).map_err(|err| err.to_string())?;
+    let len = u32::try_from(body.len()).map_err(|err| err.to_string())?;
+    let mut stream = len.to_le_bytes().to_vec();
+    stream.extend(body);
+    Ok(stream
+        .chunks(rcp2_proto::PROPERTY_REPORT_DATA_LEN)
+        .map(|chunk| {
+            std::iter::once(rcp2_proto::PROPERTY_OUT_REPORT_ID)
+                .chain(chunk.iter().copied())
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .collect())
+}
+
+/// A write request from a client: refused, shown (`check`), or queued for
+/// the session (W7: one at a time), whose outcome then comes on the
+/// returned channel. The value shown as before is the one checked now.
+fn admit(
+    shared: &SharedState,
+    request: WriteRequest,
+) -> Result<(Value, mpsc::Receiver<WriteOutcome>), WriteOutcome> {
+    let refused = |reason: String| WriteOutcome::Refused { reason };
+    let mut state = lock(shared);
+    let planned = plan(&state, &request).map_err(refused)?;
+    let before = Value::of(&planned.before);
+    if request.dry_run {
+        let reports = reports_hex(&planned.message).map_err(refused)?;
+        return Err(WriteOutcome::Planned { before, reports });
+    }
+    if state.writing {
+        return Err(refused(
+            "another write is in progress: try again in a moment".to_owned(),
+        ));
+    }
+    let (reply, outcome) = mpsc::channel();
+    state.queued = Some(Job { request, reply });
+    state.writing = true;
+    Ok((before, outcome))
+}
+
+/// What the client is told once its write is queued: the session's
+/// outcome, or, if the session ended or took too long, what is known.
+fn await_outcome(before: Value, outcome: &mpsc::Receiver<WriteOutcome>) -> WriteOutcome {
+    match outcome.recv_timeout(VERIFY_WITHIN.saturating_add(TICK.saturating_mul(4))) {
+        Ok(outcome) => outcome,
+        // Dropped unsent with the session (W8).
+        Err(RecvTimeoutError::Disconnected) => WriteOutcome::Interrupted {
+            before,
+            reason: "the board's session ended before the write was sent".to_owned(),
+        },
+        Err(RecvTimeoutError::Timeout) => WriteOutcome::Unverified {
+            before,
+            reason: "the board service did not report on the write in time".to_owned(),
+        },
+    }
+}
+
+/// The write being sent and checked, kept by the session thread.
+#[derive(Default)]
+struct Writes {
+    check: Option<Check>,
+}
+
+/// A write sent, waiting for the state read back.
+struct Check {
+    job: Job,
+    before: Value,
+    sent_at: Instant,
+    /// A dump was asked for since it was sent: the next one in holds it
+    /// (one asked for earlier may not).
+    asked: bool,
+}
+
+impl Writes {
+    /// Takes the queued write, if no other is being checked, checks it
+    /// again against the state of now (D-017), and sends it with `send`
+    /// (W6): `true` if sent, and a new dump must be asked for. `Err` if
+    /// sending failed: the session must end (W8).
+    fn start(
+        &mut self,
+        shared: &SharedState,
+        now: Instant,
+        send: impl FnOnce(&Message) -> Result<(), rcp2_hid::HidError>,
+    ) -> Result<bool, rcp2_hid::HidError> {
+        if self.check.is_some() {
+            return Ok(false);
+        }
+        let mut state = lock(shared);
+        let Some(job) = state.queued.take() else {
+            return Ok(false);
+        };
+        let planned = match plan(&state, &job.request) {
+            Ok(planned) => planned,
+            Err(reason) => {
+                state.writing = false;
+                drop(state);
+                let _ = job.reply.send(WriteOutcome::Refused { reason });
+                return Ok(false);
+            }
+        };
+        drop(state);
+        let before = Value::of(&planned.before);
+        match send(&planned.message) {
+            Ok(()) => {
+                self.check = Some(Check {
+                    job,
+                    before,
+                    sent_at: now,
+                    asked: false,
+                });
+                Ok(true)
+            }
+            Err(err) => {
+                finish(
+                    shared,
+                    job,
+                    WriteOutcome::Interrupted {
+                        before,
+                        reason: err.to_string(),
+                    },
+                );
+                Err(err)
+            }
+        }
+    }
+
+    /// A dump was asked for: the next one in is read for the check.
+    fn asked(&mut self) {
+        if let Some(check) = &mut self.check {
+            check.asked = true;
+        }
+    }
+
+    /// A dump is in: if asked for after the write, it tells whether the
+    /// board took it (W6).
+    fn dump_in(&mut self, shared: &SharedState) {
+        if !self.check.as_ref().is_some_and(|check| check.asked) {
+            return;
+        }
+        let Some(Check { job, before, .. }) = self.check.take() else {
+            return;
+        };
+        let read = lock(shared).tree.as_ref().and_then(|tree| {
+            tree.children
+                .get(job.request.index)?
+                .property(&job.request.property)
+                .cloned()
+        });
+        let outcome = match read {
+            Some(read) if rcp2_proto::same_value(&job.request.value, &read) => {
+                WriteOutcome::Verified {
+                    before,
+                    after: Value::of(&read),
+                }
+            }
+            read => WriteOutcome::NotTaken {
+                before,
+                after: read.as_ref().map(Value::of),
+            },
+        };
+        finish(shared, job, outcome);
+    }
+
+    /// W9: no state read back in time.
+    fn expire(&mut self, shared: &SharedState, now: Instant) {
+        if self
+            .check
+            .as_ref()
+            .is_some_and(|check| now.saturating_duration_since(check.sent_at) >= VERIFY_WITHIN)
+        {
+            self.unverified(shared, "the board's state was not read back in time");
+        }
+    }
+
+    /// W8, W9: the session ends with a write sent but not checked.
+    fn session_ended(&mut self, shared: &SharedState) {
+        self.unverified(
+            shared,
+            "the board's session ended before the state was read back",
+        );
+    }
+
+    fn unverified(&mut self, shared: &SharedState, reason: &str) {
+        if let Some(Check { job, before, .. }) = self.check.take() {
+            let reason = reason.to_owned();
+            finish(shared, job, WriteOutcome::Unverified { before, reason });
+        }
+    }
+}
+
+/// Tells the client, and lets the next write in (W7).
+fn finish(shared: &SharedState, job: Job, outcome: WriteOutcome) {
+    let Job { reply, .. } = job;
+    lock(shared).writing = false;
+    // The client may have given up: nothing to tell then.
+    let _ = reply.send(outcome);
+}
+
 /// Takes the instance lock, then binds the socket in a private directory,
 /// replacing one left by a killed instance. The lock (released by the
 /// kernel when the process ends, however it ends) is what tells a running
@@ -378,8 +747,21 @@ fn bind(path: &Path) -> Result<(fs::File, UnixListener), DaemonError> {
 }
 
 /// One session with the board, until it is unplugged or a read fails: read
-/// all along, subscribed only when table A says so.
-fn session(mut board: rcp2_hid::Board, shared: &SharedState, log: &mut impl Write) -> String {
+/// all along, subscribed only when table A says so; a write sent and not yet
+/// checked is reported unverified when it ends (W8, W9).
+fn session(board: rcp2_hid::Board, shared: &SharedState, log: &mut impl Write) -> String {
+    let mut writes = Writes::default();
+    let reason = read_board(board, shared, log, &mut writes);
+    writes.session_ended(shared);
+    reason
+}
+
+fn read_board(
+    mut board: rcp2_hid::Board,
+    shared: &SharedState,
+    log: &mut impl Write,
+    writes: &mut Writes,
+) -> String {
     let reports = match board.reports(Instant::now()) {
         Ok(reports) => reports,
         Err(err) => return err.to_string(),
@@ -408,20 +790,71 @@ fn session(mut board: rcp2_hid::Board, shared: &SharedState, log: &mut impl Writ
             }
             continue;
         }
-        if let Some(report) = report {
-            sync.handle(&report.bytes, shared, now);
-        }
-        if sync.due(now) {
-            let _ = writeln!(
-                log,
-                "state copy out of date: asking the board for a new dump"
-            );
-            sync.start_request(shared, now);
-            if let Err(err) = board.handshake() {
-                return err.to_string();
+        let step = look(
+            &mut sync,
+            writes,
+            shared,
+            now,
+            report.as_ref().map(|report| report.bytes.as_slice()),
+            |message| board.send(message),
+        );
+        match step {
+            Ok(Look { wrote, ask_dump }) => {
+                if wrote {
+                    let _ = writeln!(log, "setting written: reading the board's state back");
+                }
+                if ask_dump {
+                    let _ = writeln!(
+                        log,
+                        "state copy out of date: asking the board for a new dump"
+                    );
+                    if let Err(err) = board.handshake() {
+                        return err.to_string();
+                    }
+                }
             }
+            Err(err) => return format!("write failed: {err}"),
         }
     }
+}
+
+/// What one look of the session did.
+#[derive(Debug, PartialEq, Eq)]
+struct Look {
+    /// A write was sent.
+    wrote: bool,
+    /// A new dump is asked for: the caller sends the handshake.
+    ask_dump: bool,
+}
+
+/// One look of a subscribed session: the report received (if any) is read,
+/// the write being checked is told its outcome or expires (W6, W9), a queued
+/// write is sent with `send` (the board does not echo it, so the copy is
+/// then out of date and read again), and a new dump is asked for when due.
+fn look(
+    sync: &mut Tracker,
+    writes: &mut Writes,
+    shared: &SharedState,
+    now: Instant,
+    report: Option<&[u8]>,
+    send: impl FnOnce(&Message) -> Result<(), rcp2_hid::HidError>,
+) -> Result<Look, rcp2_hid::HidError> {
+    if let Some(report) = report
+        && sync.handle(report, shared, now)
+    {
+        writes.dump_in(shared);
+    }
+    writes.expire(shared, now);
+    let wrote = writes.start(shared, now, send)?;
+    if wrote {
+        sync.need(shared, now);
+    }
+    let ask_dump = sync.due(now);
+    if ask_dump {
+        sync.start_request(shared, now);
+        writes.asked();
+    }
+    Ok(Look { wrote, ask_dump })
 }
 
 /// Keeps the copy of the board state in step with the board. Told the time
@@ -476,16 +909,17 @@ impl Tracker {
         lock(shared).refreshing_since.get_or_insert(now);
     }
 
-    /// Handles one report.
-    fn handle(&mut self, report: &[u8], shared: &SharedState, now: Instant) {
+    /// Handles one report: `true` if it completed a dump, now served.
+    fn handle(&mut self, report: &[u8], shared: &SharedState, now: Instant) -> bool {
         match classify(report) {
-            Incoming::DumpChunk(chunk) => self.chunk(chunk, shared, now),
+            Incoming::DumpChunk(chunk) => return self.chunk(chunk, shared, now),
             Incoming::Change(change) => self.change(change, shared, now),
             Incoming::Ack | Incoming::Unknown => {}
         }
+        false
     }
 
-    fn chunk(&mut self, chunk: &[u8], shared: &SharedState, now: Instant) {
+    fn chunk(&mut self, chunk: &[u8], shared: &SharedState, now: Instant) -> bool {
         match self.assembler.push(chunk) {
             Ok(Some(mut tree)) => {
                 let mut applied = 0;
@@ -509,12 +943,14 @@ impl Tracker {
                 if !fits || self.wanted {
                     self.need(shared, now);
                 }
+                true
             }
             // A dump arriving, asked for or not (S13): the tree it replaces
             // is out of date.
             Ok(None) => {
                 self.progress = Some(now);
                 lock(shared).refreshing_since.get_or_insert(now);
+                false
             }
             // A chunk that belongs to no dump: our view of the stream is off.
             // The board is still sending (S14): asked again once it is
@@ -523,6 +959,7 @@ impl Tracker {
                 self.assembler = DumpAssembler::default();
                 self.progress = Some(now);
                 self.need(shared, now);
+                false
             }
         }
     }
@@ -628,7 +1065,21 @@ fn answer(stream: UnixStream, shared: &SharedState) -> io::Result<()> {
         "follow" => {
             follow(shared, Instant::now());
         }
-        _ => return writeln!(stream, "{{\"error\":\"unknown request\"}}"),
+        line => {
+            let Some(write) = WriteRequest::parse(line) else {
+                return writeln!(stream, "{{\"error\":\"unknown request\"}}");
+            };
+            let outcome = match admit(shared, write) {
+                Ok((before, outcome)) => await_outcome(before, &outcome),
+                Err(outcome) => outcome,
+            };
+            let answer = WriteDto {
+                version: PROTOCOL_VERSION,
+                outcome,
+            };
+            let json = serde_json::to_string(&answer).map_err(io::Error::other)?;
+            return writeln!(stream, "{json}");
+        }
     }
     // Built under the lock, so every field is of the same moment: it reads
     // a few nodes, cheaper than copying the tree out. The lock is released
@@ -661,8 +1112,25 @@ pub(crate) fn query(request: Request) -> Result<StateDto, DaemonError> {
     let path = socket_path()?;
     let deadline = Instant::now() + QUERY_TIMEOUT;
     let mut stream = connect(&path)?;
-    let line = exchange(&mut stream, request, deadline).map_err(|err| answer_err(&path, err))?;
+    let line =
+        exchange(&mut stream, request.line(), deadline).map_err(|err| answer_err(&path, err))?;
     parse_answer(&line)
+}
+
+/// Asks the running service to write one setting, or to show what it would
+/// write (`dry_run`); waits for the outcome, the state read back included
+/// ([`WRITE_TIMEOUT`]).
+///
+/// # Errors
+///
+/// As [`query`].
+pub(crate) fn write(request: &WriteRequest) -> Result<WriteOutcome, DaemonError> {
+    let path = socket_path()?;
+    let deadline = Instant::now() + WRITE_TIMEOUT;
+    let mut stream = connect(&path)?;
+    let line =
+        exchange(&mut stream, &request.line(), deadline).map_err(|err| answer_err(&path, err))?;
+    parse_versioned::<WriteDto>(&line).map(|answer| answer.outcome)
 }
 
 /// What a client asks the service.
@@ -684,11 +1152,11 @@ impl Request {
 }
 
 /// Sends the request and reads the answer line, all by `deadline`.
-fn exchange(stream: &mut UnixStream, request: Request, deadline: Instant) -> io::Result<String> {
+fn exchange(stream: &mut UnixStream, request: &str, deadline: Instant) -> io::Result<String> {
     stream.set_write_timeout(Some(time_left(deadline)?))?;
     // A busy service answers and hangs up without reading: the request may
     // then fail to go out, but its answer is there to read.
-    if let Err(err) = writeln!(stream, "{}", request.line())
+    if let Err(err) = writeln!(stream, "{request}")
         && !matches!(
             err.kind(),
             io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
@@ -783,8 +1251,13 @@ fn read_answer(stream: &mut UnixStream, deadline: Instant) -> io::Result<String>
     String::from_utf8(answer).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "not UTF-8"))
 }
 
-/// Reads the version alone first: another version may have another shape.
+/// Reads a state answer.
 fn parse_answer(line: &str) -> Result<StateDto, DaemonError> {
+    parse_versioned(line)
+}
+
+/// Reads the version alone first: another version may have another shape.
+fn parse_versioned<T: serde::de::DeserializeOwned>(line: &str) -> Result<T, DaemonError> {
     #[derive(Deserialize)]
     struct Versioned {
         version: u32,
@@ -812,11 +1285,14 @@ fn parse_answer(line: &str) -> Result<StateDto, DaemonError> {
 mod tests {
     use super::{
         BUSY_ANSWER, CHUNK_SILENCE, DaemonError, MAX_PENDING, PROTOCOL_VERSION, QUERY_TIMEOUT,
-        RESYNC_EVERY, Request, STALE_FOR, Shared, SharedState, StateDto, Tracker, answer,
-        answer_err, apply, bind, board_absent, check_version, connect, exchange, follow, lock,
-        parse_answer, read_answer, session_ended, session_started, take_subscription, turn_away,
+        RESYNC_EVERY, Request, STALE_FOR, Shared, SharedState, StateDto, Tracker, VERIFY_WITHIN,
+        Value, WriteDto, WriteOutcome, WriteRequest, Writes, admit, answer, answer_err, apply,
+        await_outcome, bind, board_absent, check_version, connect, exchange, follow, lock, look,
+        parse_answer, parse_versioned, read_answer, session_ended, session_started,
+        take_subscription, turn_away,
     };
     use rcp2_proto::{Change, Node, Var};
+    use rcp2_proto::{Message, WriteValue};
     use std::io::Write as _;
     use std::os::unix::net::UnixStream;
     use std::path::Path;
@@ -930,6 +1406,8 @@ mod tests {
             refreshing_since: Some(asked),
             starting_since: None,
             notifications: 0,
+            queued: None,
+            writing: false,
         };
         let soon = StateDto::new(&shared, asked + Duration::from_secs(1));
         assert!(soon.state_known);
@@ -1015,7 +1493,7 @@ mod tests {
         turn_away(theirs);
         let answer = exchange(
             &mut ours,
-            Request::State,
+            Request::State.line(),
             Instant::now() + Duration::from_secs(1),
         )
         .map_err(|err| answer_err(Path::new("test.sock"), err))
@@ -1508,6 +1986,379 @@ mod tests {
         session_started(&shared);
         assert!(!take_subscription(&shared, false, t0 + secs(1.0)));
         assert!(!served(&shared, t0).subscribed);
+    }
+
+    // Table W of `05-Etats-et-flux` § 7 bis: writing one setting.
+
+    const MIC_1: usize = 1;
+
+    fn mic_1(gain: f64) -> Node {
+        Node {
+            name: "CHANNEL".to_owned(),
+            properties: vec![
+                ("channelInputSource".to_owned(), Var::Int(0)),
+                ("eqHighGain".to_owned(), Var::Double(gain)),
+            ],
+            children: vec![],
+        }
+    }
+
+    fn board_with(gain: f64) -> Node {
+        Node {
+            name: "ROOT".to_owned(),
+            properties: vec![],
+            children: vec![Node::default(), mic_1(gain)],
+        }
+    }
+
+    /// A followed board whose state is read: writes may go.
+    fn writable() -> SharedState {
+        SharedState::new(std::sync::Mutex::new(Shared {
+            connected: true,
+            subscribed: true,
+            tree: Some(board_with(0.79)),
+            ..Shared::default()
+        }))
+    }
+
+    fn gain(raw: f64, dry_run: bool) -> WriteRequest {
+        WriteRequest {
+            dry_run,
+            index: MIC_1,
+            source: 0,
+            property: "eqHighGain".to_owned(),
+            value: WriteValue::Double(raw),
+        }
+    }
+
+    fn refusal(
+        outcome: Result<(Value, std::sync::mpsc::Receiver<WriteOutcome>), WriteOutcome>,
+    ) -> String {
+        match outcome {
+            Err(WriteOutcome::Refused { reason }) => reason,
+            Err(other) => panic!("not refused: {other:?}"),
+            Ok(_) => panic!("not refused: queued"),
+        }
+    }
+
+    /// Sends the queued write; the messages sent.
+    fn send_queued(writes: &mut Writes, shared: &SharedState, now: Instant) -> Vec<Message> {
+        let mut sent = Vec::new();
+        let started = writes.start(shared, now, |message| {
+            sent.push(message.clone());
+            Ok(())
+        });
+        assert_eq!(started.unwrap(), !sent.is_empty());
+        sent
+    }
+
+    #[test]
+    fn w_requests_go_over_the_socket_as_one_line() {
+        for request in [
+            gain(0.779_999_971_389_770_5, false),
+            gain(1.0, true),
+            WriteRequest {
+                value: WriteValue::Bool(false),
+                property: "hpfOn".to_owned(),
+                ..gain(0.0, false)
+            },
+        ] {
+            assert_eq!(WriteRequest::parse(&request.line()), Some(request));
+        }
+        for junk in [
+            "set 1 0 eqHighGain",
+            "set x 0 eqHighGain 1",
+            "set 1 0 a 1 2",
+            "put 1 0 a 1",
+        ] {
+            assert_eq!(WriteRequest::parse(junk), None, "{junk}");
+        }
+    }
+
+    #[test]
+    fn w1_nothing_is_written_unless_the_board_is_followed_and_read() {
+        let t0 = Instant::now();
+        let cases: [(&str, Shared); 5] = [
+            ("not connected", Shared::default()),
+            (
+                "not followed",
+                Shared {
+                    connected: true,
+                    tree: Some(board_with(0.79)),
+                    ..Shared::default()
+                },
+            ),
+            (
+                "being read",
+                Shared {
+                    connected: true,
+                    subscribed: true,
+                    ..Shared::default()
+                },
+            ),
+            (
+                "being read",
+                Shared {
+                    connected: true,
+                    subscribed: true,
+                    tree: Some(board_with(0.79)),
+                    refreshing_since: Some(t0),
+                    ..Shared::default()
+                },
+            ),
+            (
+                "being read",
+                Shared {
+                    connected: true,
+                    subscribed: true,
+                    tree: Some(board_with(0.79)),
+                    starting_since: Some(t0),
+                    ..Shared::default()
+                },
+            ),
+        ];
+        for (why, state) in cases {
+            let shared = SharedState::new(std::sync::Mutex::new(state));
+            for dry_run in [false, true] {
+                let reason = refusal(admit(&shared, gain(0.78, dry_run)));
+                assert!(reason.contains(why), "{reason}");
+            }
+            assert!(lock(&shared).queued.is_none() && !lock(&shared).writing);
+        }
+    }
+
+    #[test]
+    fn w2_w4_the_service_checks_the_write_against_its_state() {
+        let shared = writable();
+        let refused = [
+            WriteRequest {
+                source: 7,
+                ..gain(0.78, false)
+            },
+            WriteRequest {
+                index: 0,
+                ..gain(0.78, false)
+            },
+            WriteRequest {
+                property: "inputMicrophoneGain".to_owned(),
+                ..gain(0.78, false)
+            },
+            gain(1.5, false),
+            WriteRequest {
+                value: WriteValue::Bool(true),
+                ..gain(0.0, false)
+            },
+        ];
+        for request in refused {
+            refusal(admit(&shared, request));
+        }
+        assert!(lock(&shared).queued.is_none() && !lock(&shared).writing);
+    }
+
+    #[test]
+    fn a_dry_run_shows_the_report_and_queues_nothing() {
+        let shared = writable();
+        match admit(&shared, gain(0.78, true)) {
+            Err(WriteOutcome::Planned { before, reports }) => {
+                assert_eq!(before, Value::Number(0.79));
+                assert_eq!(reports.len(), 1);
+                assert!(reports[0].starts_with("03 1b 00 00 00 01 01 01 01 01 65 71"));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(lock(&shared).queued.is_none() && !lock(&shared).writing);
+    }
+
+    #[test]
+    fn w6_one_message_then_a_dump_asked_for_after_it_tells_the_outcome() {
+        let t0 = Instant::now();
+        let shared = writable();
+        let (before, outcome) = admit(&shared, gain(0.78, false)).unwrap();
+        assert_eq!(before, Value::Number(0.79));
+        let mut writes = Writes::default();
+        let sent = send_queued(&mut writes, &shared, t0);
+        assert_eq!(
+            sent,
+            vec![Message::SetProperty {
+                path: vec![MIC_1],
+                name: "eqHighGain".to_owned(),
+                value: WriteValue::Double(0.78),
+            }]
+        );
+        // A dump asked for before the write may not hold it: not read.
+        writes.dump_in(&shared);
+        assert!(outcome.try_recv().is_err());
+        writes.asked();
+        lock(&shared).tree = Some(board_with(0.780_001));
+        writes.dump_in(&shared);
+        assert_eq!(
+            outcome.try_recv().unwrap(),
+            WriteOutcome::Verified {
+                before: Value::Number(0.79),
+                after: Value::Number(0.780_001),
+            }
+        );
+        assert!(!lock(&shared).writing);
+        // The next write may go.
+        assert!(admit(&shared, gain(0.79, false)).is_ok());
+    }
+
+    #[test]
+    fn w6_a_value_the_board_did_not_take_is_said() {
+        let t0 = Instant::now();
+        let shared = writable();
+        let (_, outcome) = admit(&shared, gain(0.78, false)).unwrap();
+        let mut writes = Writes::default();
+        send_queued(&mut writes, &shared, t0);
+        writes.asked();
+        writes.dump_in(&shared);
+        assert_eq!(
+            outcome.try_recv().unwrap(),
+            WriteOutcome::NotTaken {
+                before: Value::Number(0.79),
+                after: Some(Value::Number(0.79)),
+            }
+        );
+        assert!(!lock(&shared).writing);
+    }
+
+    #[test]
+    fn w6_the_write_is_checked_again_when_it_is_sent() {
+        let t0 = Instant::now();
+        let shared = writable();
+        let (_, outcome) = admit(&shared, gain(0.78, false)).unwrap();
+        // The board's state changed shape in between.
+        lock(&shared).refreshing_since = Some(t0);
+        let mut writes = Writes::default();
+        assert!(send_queued(&mut writes, &shared, t0).is_empty());
+        assert!(matches!(
+            outcome.try_recv().unwrap(),
+            WriteOutcome::Refused { .. }
+        ));
+        assert!(!lock(&shared).writing);
+    }
+
+    #[test]
+    fn w7_one_write_at_a_time() {
+        let t0 = Instant::now();
+        let shared = writable();
+        let (_, outcome) = admit(&shared, gain(0.78, false)).unwrap();
+        let reason = refusal(admit(&shared, gain(0.77, false)));
+        assert!(reason.contains("another write"), "{reason}");
+        // Still while it is checked.
+        let mut writes = Writes::default();
+        send_queued(&mut writes, &shared, t0);
+        refusal(admit(&shared, gain(0.77, false)));
+        // Should one be queued anyway, the session does not send it while
+        // another is checked.
+        lock(&shared).writing = false;
+        let (_, second) = admit(&shared, gain(0.77, false)).unwrap();
+        assert!(send_queued(&mut writes, &shared, t0).is_empty());
+        assert!(second.try_recv().is_err() && outcome.try_recv().is_err());
+    }
+
+    #[test]
+    fn w8_a_failed_write_ends_the_session_and_says_so() {
+        let t0 = Instant::now();
+        let shared = writable();
+        let (_, outcome) = admit(&shared, gain(0.78, false)).unwrap();
+        let mut writes = Writes::default();
+        let failed = writes.start(&shared, t0, |_| Err(rcp2_hid::HidError::NotFound));
+        assert!(failed.is_err());
+        assert!(matches!(
+            outcome.try_recv().unwrap(),
+            WriteOutcome::Interrupted { before: Value::Number(raw), .. } if (raw - 0.79).abs() < 1e-9
+        ));
+        assert!(!lock(&shared).writing);
+        // A write still queued when the session ends was never sent.
+        let (before, outcome) = admit(&shared, gain(0.78, false)).unwrap();
+        session_ended(&shared);
+        assert!(matches!(
+            await_outcome(before, &outcome),
+            WriteOutcome::Interrupted { .. }
+        ));
+    }
+
+    #[test]
+    fn w9_sent_but_not_read_back_is_never_called_done() {
+        let t0 = Instant::now();
+        let shared = writable();
+        let (_, outcome) = admit(&shared, gain(0.78, false)).unwrap();
+        let mut writes = Writes::default();
+        send_queued(&mut writes, &shared, t0);
+        writes.expire(&shared, t0 + just_before(VERIFY_WITHIN));
+        assert!(outcome.try_recv().is_err());
+        writes.expire(&shared, t0 + VERIFY_WITHIN);
+        assert!(matches!(
+            outcome.try_recv().unwrap(),
+            WriteOutcome::Unverified { .. }
+        ));
+        assert!(!lock(&shared).writing);
+        // The session ends before the dump.
+        let (_, outcome) = admit(&shared, gain(0.78, false)).unwrap();
+        send_queued(&mut writes, &shared, t0);
+        writes.session_ended(&shared);
+        assert!(matches!(
+            outcome.try_recv().unwrap(),
+            WriteOutcome::Unverified { .. }
+        ));
+    }
+
+    #[test]
+    fn w6_the_session_reads_the_board_back_after_a_write() {
+        let t0 = Instant::now();
+        let shared = writable();
+        let mut sync = Tracker::default();
+        let mut writes = Writes::default();
+        // The last dump was asked for just now: the next one waits.
+        sync.start_request(&shared, t0);
+        for report in dump_reports(&board_with(0.79)) {
+            look(&mut sync, &mut writes, &shared, t0, Some(&report), |_| {
+                Ok(())
+            })
+            .unwrap();
+        }
+        let (_, outcome) = admit(&shared, gain(0.78, false)).unwrap();
+        let first = look(&mut sync, &mut writes, &shared, t0, None, |_| Ok(())).unwrap();
+        assert_eq!(
+            first,
+            super::Look {
+                wrote: true,
+                ask_dump: false
+            }
+        );
+        // The copy no longer matches the board: served as refreshing.
+        assert!(refreshing(&shared, t0));
+        let later = t0 + RESYNC_EVERY;
+        let asked = look(&mut sync, &mut writes, &shared, later, None, |_| Ok(())).unwrap();
+        assert!(asked.ask_dump && !asked.wrote);
+        for report in dump_reports(&board_with(0.78)) {
+            look(
+                &mut sync,
+                &mut writes,
+                &shared,
+                later,
+                Some(&report),
+                |_| panic!("nothing more to send"),
+            )
+            .unwrap();
+        }
+        assert!(matches!(
+            outcome.try_recv().unwrap(),
+            WriteOutcome::Verified { .. }
+        ));
+        assert!(!refreshing(&shared, later));
+    }
+
+    #[test]
+    fn a_write_request_is_answered_over_the_socket() {
+        let shared = writable();
+        let (mut ours, theirs) = UnixStream::pair().unwrap();
+        writeln!(ours, "{}", gain(0.78, true).line()).unwrap();
+        answer(theirs, &shared).unwrap();
+        let line = read_answer(&mut ours, Instant::now() + Duration::from_secs(1)).unwrap();
+        let answer: WriteDto = parse_versioned(&line).unwrap();
+        assert!(matches!(answer.outcome, WriteOutcome::Planned { .. }));
     }
 
     #[test]

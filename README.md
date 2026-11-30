@@ -142,7 +142,12 @@ dangerous commands cannot be sent at all:
 - The only mode command it can build is "normal mode". The bytes that put the
   board into firmware-update mode or start a firmware flash are not
   representable in the code.
-- It never writes a setting to the board yet: today it only reads.
+- It writes a setting only when you ask (`rcp2ctl set`), one at a time, and
+  only a channel processing setting from a fixed list (filter, gate,
+  compressor, de-esser, EQ, APHEX and their switches) that the board's
+  current state holds, with the exact messages the official RØDE app sends.
+  Faders, mutes, input gain, effects and system settings are never written.
+  **Not yet tried on a real board**: treat it as experimental.
 - It never updates, sends or touches firmware.
 
 One effect is known and harmless, but you need to know about it:
@@ -286,6 +291,27 @@ then follows the board until it is powered off: turn it off before the
 computer (see [Risks](#5-risks)). Fails with a clear message if the service is
 not running.
 
+### `rcp2ctl set <strip> <setting> <value> [--raw] [--dry-run]`
+
+Changes one processing setting of a channel strip, as on the board's screen:
+`rcp2ctl set mic1 eqHighGain 6.7` (dB), `rcp2ctl set mic1 hpfFrequency 100`
+(Hz), `rcp2ctl set mic1 hpfOn false`. The strip is named by its source as
+`rcp2ctl board` shows it (`mic1`, `usb1`…) or by its tree index (`0x01a`);
+the setting by its property name (an unknown one lists them). Values are in
+the screen's unit (dB, Hz, ms, ratio, %) and rounded to a knob step, as the
+board does; `--raw` takes the raw value from 0 to 1 (needed for Depth,
+Sparkle and Punch, whose unit is not known). Switches take `true` or `false`,
+the property's own value (`channelBypassProcessing true` turns processing
+off).
+
+The board must be followed (`rcp2ctl board` first). The board service checks
+the setting against the board's current state, sends it, then reads the whole
+state back (the board does not confirm writes): it says "read back from the
+board" only when the new value is there, and otherwise prints the value
+before and the command to put it back. `--dry-run` shows the value before
+and the report that would be sent, and sends nothing. Experimental: see
+[Risks](#5-risks).
+
 ### `rcp2ctl daemon`
 
 Runs the board service in the foreground. You normally never run it yourself:
@@ -367,8 +393,8 @@ and recreates the named outputs once the board's sound card is back (see
 
 Other commands ask it for the state through a socket in your private runtime
 directory (`$XDG_RUNTIME_DIR/rodecasterpro2-linux/board.sock`, mode 0600):
-only your user can talk to it. It is read-only: it never writes a setting to
-the board.
+only your user can talk to it. It writes to the board only for `rcp2ctl set`
+(see [What is never done](#104-what-is-never-done)), one write at a time.
 
 Only one service runs at a time: it holds a lock file next to the socket, and a
 second one refuses to start. If the service crashes, systemd starts it again

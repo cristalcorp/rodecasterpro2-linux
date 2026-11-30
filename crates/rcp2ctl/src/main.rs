@@ -3,6 +3,7 @@
 mod daemon;
 mod keeper;
 mod service;
+mod set;
 mod settings;
 mod tui;
 
@@ -74,6 +75,31 @@ enum Command {
     /// board service. The service then follows the board until it is powered
     /// off: power it off before the computer.
     Board,
+    /// Change one processing setting of a channel strip (High-Pass Filter,
+    /// Noise Gate, Compellor, De-Esser, EQ, APHEX) as on the board's screen.
+    ///
+    /// The board service writes it, then reads the board back to tell
+    /// whether it was taken. The board must be followed (`rcp2ctl board`).
+    Set {
+        /// Channel strip: its source as `rcp2ctl board` shows it (mic1,
+        /// usb1, chat…) or its tree index (0x01a).
+        channel: String,
+        /// Setting, by property name (eqHighGain, hpfOn…); an unknown name
+        /// lists them.
+        setting: String,
+        /// New value in the screen's unit (dB, Hz, ms, ratio, %), or
+        /// true/false for a switch (the property's own value:
+        /// channelBypassProcessing true = processing off).
+        #[arg(allow_negative_numbers = true)]
+        value: String,
+        /// The value is raw (0 to 1), not in the screen's unit.
+        #[arg(long)]
+        raw: bool,
+        /// Show the value before and the report that would be sent; send
+        /// nothing.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Run the board service in the foreground (normally started by systemd,
     /// see `rcp2ctl hid setup`). Keeps the control session read, so the board's
     /// faders keep working, and serves its state to the other commands.
@@ -182,6 +208,18 @@ enum CliError {
     CommandFailed(String),
     #[error("cannot write output: {0}")]
     Output(#[from] io::Error),
+    #[error("`{0}` is not a setting rcp2ctl writes; settings: {1}")]
+    UnknownSetting(String, String),
+    #[error("{0}")]
+    BadValue(String),
+    #[error("{0}")]
+    BoardNotReady(String),
+    #[error("{0}")]
+    NoStrip(String),
+    #[error("write refused: {0}")]
+    WriteRefused(String),
+    #[error("the write was not confirmed by the board (see above)")]
+    WriteNotConfirmed,
 }
 
 fn main() -> ExitCode {
@@ -230,6 +268,22 @@ fn run(command: Command, out: &mut impl Write) -> Result<(), CliError> {
         Command::Default { channel } => set_default(&prepare(&load_settings()?)?, channel, out),
         Command::Hid { command } => hid(command, out),
         Command::Board => board(out),
+        Command::Set {
+            channel,
+            setting,
+            value,
+            raw,
+            dry_run,
+        } => set::set(
+            &set::SetArgs {
+                channel: &channel,
+                setting: &setting,
+                value: &value,
+                raw,
+                dry_run,
+            },
+            out,
+        ),
         Command::Daemon => daemon::run(&mut io::stderr()).map_err(Into::into),
         Command::Persist { state } => {
             let settings = load_settings()?;

@@ -16,11 +16,15 @@
 //! the only report-1 frame it can produce comes from [`ModeCommand`], which
 //! has a single variant.
 
+mod processing;
 mod state;
 mod stream;
 mod tree;
 mod write;
 
+pub use processing::{
+    Kind, Plan, Refusal, SETTINGS, Scale, Setting, UnitError, on_wire, plan, same_value, setting,
+};
 pub use state::{BoardState, ChannelState, InputSource};
 pub use stream::{
     ACK_REPORT_ID, Change, DumpAssembler, DumpError, Incoming, PathNotFound, apply_property,
