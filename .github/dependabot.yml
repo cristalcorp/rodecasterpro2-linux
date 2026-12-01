@@ -1,11 +1,20 @@
 version: 2
 updates:
+  # One pull request per ecosystem and week: with "branches must be up to
+  # date" on main, separate pull requests each had to be rebased after every
+  # merge.
   - package-ecosystem: cargo
     directory: /
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    groups:
+      cargo:
+        patterns: ["*"]
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
+    groups:
+      github-actions:
+        patterns: ["*"]
